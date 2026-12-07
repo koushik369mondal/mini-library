@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Mini Library Lending System (Serverless Full-Stack)
+
+Parameters:
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: 64-character hex secret for signing HS256 JWT tokens
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures:
+      - arm64
+    CodeUri: src/
+    MemorySize: 512
+    Timeout: 10
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        BOOKS_TABLE: !Ref BooksTable
+        LOANS_TABLE: !Ref LoansTable
+        UPLOADS_BUCKET: !Ref UploadsBucket
+        JWT_SECRET: !Ref JwtSecret
+
+Resources:
+  # ============================================================================
+  # 1. DynamoDB Tables
+  # ============================================================================
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: mobile
+          AttributeType: S
+      KeySchema:
+        - AttributeName: mobile
+          KeyType: HASH
+
+  BooksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: bookId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: bookId
+          KeyType: HASH
+
+  LoansTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: loanId
+          AttributeType: S
+        - AttributeName: mobile
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: loanId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: byMember
+          KeySchema:
+            - AttributeName: mobile
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ============================================================================
+  # 2. Private S3 Buckets (Frontend Hosting + Member ID Proof Uploads)
+  # ============================================================================
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [POST, GET, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 300
+
+  # ============================================================================
+  # 3. HTTP API Gateway
+  # ============================================================================
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+        MaxAge: 600
+
+  # ============================================================================
+  # 4. Lambda Functions (Least-Privilege IAM Policies)
+  # ============================================================================
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers/auth.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Register:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/register
+            Method: POST
+        Login:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/login
+            Method: POST
+        Me:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /me
+            Method: GET
+
+  BooksFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers/books.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BooksTable
+      Events:
+        ListBooks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /books
+            Method: GET
+        ReadBook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /books/{id}
+            Method: GET
+        CreateBook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /books
+            Method: POST
+        UpdateBook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /books/{id}
+            Method: PUT
+        DeleteBook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /books/{id}
+            Method: DELETE
+
+  LoansFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers/loans.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LoansTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BooksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        RequestLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /loans
+            Method: POST
+        MyLoans:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /loans/mine
+            Method: GET
+        AllLoans:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /loans
+            Method: GET
+        UpdateStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /loans/{id}
+            Method: PATCH
+
+  UploadsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers/uploads.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - S3CrudPolicy:
+            BucketName: !Ref UploadsBucket
+      Events:
+        CreateUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /uploads/id-proof
+            Method: POST
+        SaveIdProof:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /me/id-proof
+            Method: PUT
+        GetMemberIdProof:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /admin/users/{mobile}/id-proof
+            Method: GET
+
+  # ============================================================================
+  # 5. CloudFront CDN + OAC + URL Rewrite Function for Next.js Static Export
+  # ============================================================================
+  SiteOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-site-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  UrlRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-url-rewrite'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Appends index.html to directory paths for Next.js static export
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          if (uri.endsWith('/')) {
+            request.uri += 'index.html';
+          } else if (!uri.includes('.')) {
+            request.uri += '/index.html';
+          }
+          return request;
+        }
+
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3SiteOrigin
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3SiteOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # AWS Managed CachingOptimized Policy ID
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt UrlRewriteFunction.FunctionARN
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 10
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}'
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API Gateway base URL
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  SiteUrl:
+    Description: CloudFront HTTPS frontend URL
+    Value: !Sub 'https://${SiteDistribution.DomainName}'
+  SiteBucketName:
+    Description: S3 bucket for static frontend build
+    Value: !Ref SiteBucket
+  UploadsBucketName:
+    Description: S3 bucket for private ID proofs
+    Value: !Ref UploadsBucket
+  DistributionId:
+    Description: CloudFront Distribution ID
+    Value: !Ref SiteDistribution
+  UsersTableName:
+    Description: DynamoDB Users table name
+    Value: !Ref UsersTable
+  BooksTableName:
+    Description: DynamoDB Books table name
+    Value: !Ref BooksTable
+  LoansTableName:
+    Description: DynamoDB Loans table name
+    Value: !Ref LoansTable
