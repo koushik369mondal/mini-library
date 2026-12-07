@@ -12,22 +12,21 @@ export function signToken(user) {
 }
 
 export function requireUser(event) {
-    const auth = event.headers?.authorization || event.headers?.Authorization || '';
-    if (!auth.startsWith('Bearer ')) {
-        throw new HttpError(401, 'Missing or invalid token');
-    }
+    const header = event.headers?.authorization || event.headers?.Authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!token) throw new HttpError(401, 'Please log in first');
+
     try {
-        const payload = jwt.verify(auth.slice(7), SECRET, { algorithms: ['HS256'] });
-        return { mobile: payload.sub, role: payload.role, name: payload.name };
+        const p = jwt.verify(token, SECRET, { algorithms: ['HS256'] });
+        return { mobile: p.sub, role: p.role, name: p.name };
     } catch {
-        throw new HttpError(401, 'Invalid or expired token');
+        throw new HttpError(401, 'Session expired. Please log in again');
     }
 }
 
+// TRAP 3 (Role Check) - the real protection lives here, on the server.
 export function requireAdmin(event) {
     const user = requireUser(event);
-    if (user.role !== 'admin') {
-        throw new HttpError(403, 'Access Denied');
-    }
+    if (user.role !== 'admin') throw new HttpError(403, 'Access Denied');
     return user;
 }
